@@ -27,6 +27,14 @@ pub fn ports_dir() -> PathBuf {
     backend::game_home().join("ports")
 }
 
+/// Stage downloads in the system temp folder so relocation never copies them.
+pub fn downloads() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("horizon-modpack-download-")
+        .tempdir()
+        .map_err(|e| e.to_string())
+}
+
 /// A pack's folder name: its name in lowercase words joined by dashes.
 pub fn slug(name: &str) -> String {
     let words: Vec<String> = name
@@ -34,10 +42,15 @@ pub fn slug(name: &str) -> String {
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_lowercase)
         .collect();
-    if words.is_empty() {
-        "pack".into()
+    let slug = if words.is_empty() {
+        "pack".to_string()
     } else {
         words.join("-")
+    };
+    if crate::servers::device_slug(&slug) {
+        format!("{slug}-1")
+    } else {
+        slug
     }
 }
 
@@ -392,7 +405,8 @@ pub(crate) fn read_listed(work: PathBuf) -> Result<Listed, String> {
     Ok(Listed { slug, title, work })
 }
 
-/// Missing pack roots are empty. Checked callers preserve errors for every candidate directory.
+/// Missing pack roots are empty. A directory belongs to the scan once it has a manifest.
+/// Use symlink metadata so a dangling manifest link still reaches the reader and reports an error.
 pub(crate) fn pack_folders(
     dir: &Path,
 ) -> Result<impl Iterator<Item = Result<PathBuf, String>> + '_, String> {
@@ -408,9 +422,15 @@ pub(crate) fn pack_folders(
         };
         let path = entry.path();
         match fs::metadata(&path) {
-            Ok(meta) if !meta.is_dir() => None,
+            Ok(meta) if !meta.is_dir() => return None,
+            Ok(_) => {}
+            Err(e) => return Some(Err(format!("{}: {e}", path.display()))),
+        }
+        let manifest = path.join("pack.json");
+        match fs::symlink_metadata(&manifest) {
             Ok(_) => Some(Ok(path)),
-            Err(e) => Some(Err(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(format!("{}: {e}", manifest.display()))),
         }
     }))
 }
@@ -428,6 +448,29 @@ pub fn carried(work: &Path) -> Vec<PathBuf> {
     mods
 }
 
+/// The work folder for importing `name`: `ports/<slug>/`, except that an
+/// import laid down before slugs avoided Windows device names keeps its
+/// folder (`ports/con`) when its recorded pack name matches — or recorded
+/// only a fallback (`modlist` or empty, the names `import` replaces with the
+/// file stem) — re-importing it retains its jars and ports instead of
+/// starting a second profile at `ports/con-1`. Fresh imports always take
+/// the safe slug.
+fn work_dir_in(ports: &Path, name: &str) -> PathBuf {
+    let slug = slug(name);
+    if let Some(legacy) = slug.strip_suffix("-1") {
+        if crate::servers::device_slug(legacy) {
+            let dir = ports.join(legacy);
+            let existing: Option<Pack> = pipeline::read_json(&dir.join("pack.json")).ok();
+            if existing.is_some_and(|pack| {
+                pack.name == name || pack.name.is_empty() || pack.name == "modlist"
+            }) {
+                return dir;
+            }
+        }
+    }
+    ports.join(slug)
+}
+
 /// Imports the pack at `path` into `ports/<slug>/` and writes its coverage report from
 /// metadata (Modrinth answers by file hash; nothing is downloaded yet). Importing the same pack
 /// again keeps the jars and ports it already has.
@@ -440,7 +483,7 @@ pub fn import(path: &Path, log: Log) -> Result<Imported, String> {
     } else {
         pack.name.clone()
     };
-    let work = ports_dir().join(slug(&name));
+    let work = work_dir_in(&ports_dir(), &name);
     log(format!("Importing {name} into {}", work.display()));
     pipeline::import(path, &work, log)?;
     pipeline::inventory(&work, false, log)?;
@@ -685,10 +728,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn downloads_use_separate_temporary_folders_and_clean_up_on_drop() {
+        let first = downloads().unwrap();
+        let second = downloads().unwrap();
+        assert_eq!(first.path().parent(), Some(std::env::temp_dir().as_path()));
+        assert_ne!(first.path(), second.path());
+        let finished = first.path().to_owned();
+        fs::write(finished.join("pack.mrpack"), b"download").unwrap();
+        drop(first);
+        assert!(!finished.exists());
+        assert!(second.path().is_dir(), "another download stays active");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_pack_scan_reports_dangling_links() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("pack");
+        fs::create_dir(&work).unwrap();
+        let manifest = work.join("pack.json");
+        symlink(work.join("missing.json"), &manifest).unwrap();
+        let error = listed_checked_in(root.path()).err().unwrap();
+        assert!(error.contains(&manifest.display().to_string()), "{error}");
+
+        fs::remove_file(manifest).unwrap();
+        let dangling = root.path().join("dangling");
+        symlink(root.path().join("missing"), &dangling).unwrap();
+        let error = listed_checked_in(root.path()).err().unwrap();
+        assert!(error.contains(&dangling.display().to_string()), "{error}");
+    }
+
+    #[test]
     fn slugs() {
         assert_eq!(slug("All the Mods 10"), "all-the-mods-10");
         assert_eq!(slug("Create: Above & Beyond!"), "create-above-beyond");
         assert_eq!(slug("  "), "pack");
+        assert_eq!(slug("CON"), "con-1");
+        assert_eq!(slug("Com1"), "com1-1");
+        assert_eq!(slug("console"), "console");
+        assert_eq!(slug("com10"), "com10");
+    }
+
+    #[test]
+    fn a_legacy_device_named_import_keeps_its_folder() {
+        let ports = tempfile::tempdir().unwrap();
+        // A fresh import of a device-named pack takes the safe slug.
+        assert_eq!(work_dir_in(ports.path(), "CON"), ports.path().join("con-1"));
+        // On Windows the legacy folder cannot even be created (that is the
+        // point of the safe slug): legacy device-named imports only exist
+        // off Windows.
+        #[cfg(not(windows))]
+        {
+            // An import laid down under the plain device slug resolves to it
+            // when its recorded name matches, so re-importing retains its
+            // content.
+            let legacy = ports.path().join("con");
+            fs::create_dir_all(&legacy).unwrap();
+            let write_pack = |name: &str| {
+                pipeline::write_json(
+                    &legacy.join("pack.json"),
+                    &Pack {
+                        name: name.into(),
+                        ..Pack::default()
+                    },
+                )
+                .unwrap();
+            };
+            write_pack("CON");
+            assert_eq!(work_dir_in(ports.path(), "CON"), legacy);
+            // A different pack whose slug is also con-1 does not take it over.
+            assert_eq!(
+                work_dir_in(ports.path(), "Con 1"),
+                ports.path().join("con-1")
+            );
+            // A fallback-recorded name (`modlist`, replaced by the file stem
+            // at import) still resolves to the legacy folder for its stem.
+            write_pack("modlist");
+            assert_eq!(work_dir_in(ports.path(), "CON"), legacy);
+        }
     }
 
     #[test]
